@@ -11,9 +11,13 @@ zns_device.h
 /home/amir/msc-stosys-skeleton/src/m23-ftl/zns_device.h
 cerrno
 -
+condition_variable
+-
 cstddef
 -
 cstdint
+-
+cstdio
 -
 cstring
 -
@@ -27,11 +31,17 @@ new
 -
 stdexcept
 -
+system_error
+-
+thread
+-
 unordered_map
 -
 vector
 -
 unistd.h
+-
+cstdlib
 -
 
 /home/amir/msc-stosys-skeleton/src/m23-ftl/zns_device.h
