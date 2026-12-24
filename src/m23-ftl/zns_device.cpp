@@ -38,6 +38,7 @@ SOFTWARE.
 #include <vector>
 #include <unistd.h>
 #include <cstdlib>
+#include <unordered_set>
 
 namespace {
 
@@ -52,16 +53,315 @@ struct ftl_state {
     uint64_t zone_capacity_lbas;
     uint64_t num_zones;
     uint32_t log_zones;
+    uint32_t gc_wmark;
+    uint64_t spare_zone;
 
     // Mapping tables
     std::unordered_map<uint64_t, uint64_t> page_map;
     std::vector<uint64_t> zone_map;
+    std::vector<std::vector<uint64_t>> reverse_map;
 
     // Log management
     std::vector<uint64_t> log_wp;
     std::vector<uint64_t> data_wp;
     uint32_t active_log = 0;
+
+    // Garbage collection thread management
+    std::thread gc_thread;
+    std::mutex gc_mutex;
+    std::condition_variable gc_cv;
+
+    bool stop_gc = false;
+    int gc_error = 0;
+    uint64_t gc_events = 0;
 };
+
+// for GC, we need to have the number of free log zones
+// free log zones have their write pointer at 0
+uint32_t count_free_log_zones(const ftl_state *state) {
+    uint32_t count = 0;
+
+    for (uint32_t i = 0; i < state->log_zones; i++) {
+        if (state->log_wp[i] == 0)
+            count++;
+    }
+
+    return count;
+}
+
+bool should_start_gc(const ftl_state *state) {
+
+    if (count_free_log_zones(state) > state->gc_wmark)
+        return false;
+
+    for (uint32_t i = 0; i < state->log_zones; i++) {
+
+        if (state->log_wp[i] == state->zone_capacity_lbas)
+            return true;
+    }
+
+    return false;
+}
+
+std::unordered_set<uint64_t> get_valid_data_zones(
+    const ftl_state *state,
+    uint32_t log_zone)
+{
+    std::unordered_set<uint64_t> data_zones;
+
+    for (uint64_t offset = 0;
+         offset < state->log_wp[log_zone];
+         offset++) {
+
+        uint64_t logical_lpa =
+            state->reverse_map[log_zone][offset];
+
+        uint64_t physical_lba =
+            log_zone * state->zone_size_lbas + offset;
+
+        auto entry = state->page_map.find(logical_lpa);
+
+        if (entry != state->page_map.end() &&
+            entry->second == physical_lba) {
+
+            uint64_t logical_zone =
+                logical_lpa / state->zone_capacity_lbas;
+
+            data_zones.insert(logical_zone);
+        }
+    }
+
+    return data_zones;
+}
+
+int select_victim(const ftl_state *state) {
+
+    int victim = -1;
+
+    size_t min_cost =
+        std::numeric_limits<size_t>::max();
+
+    for (uint32_t i = 0; i < state->log_zones; i++) {
+
+        if (state->log_wp[i] != state->zone_capacity_lbas)
+            continue;
+
+        size_t cost = get_valid_data_zones(state, i).size();
+
+        if (cost < min_cost) {
+            min_cost = cost;
+            victim = i;
+        }
+    }
+
+    return victim;
+}
+
+// main gc function
+int merge_data_zone(ftl_state *state,
+                    uint64_t logical_zone)
+{
+    uint64_t old_data_zone =
+        state->zone_map[logical_zone];
+
+    uint64_t new_data_zone =
+        state->spare_zone;
+
+    uint64_t first_lpa =
+        logical_zone * state->zone_capacity_lbas;
+
+    std::vector<uint8_t> buffer(state->lba_size);
+
+    for (uint64_t offset = 0;
+         offset < state->zone_capacity_lbas;
+         offset++) {
+
+        uint64_t logical_lpa = first_lpa + offset;
+
+        auto entry = state->page_map.find(logical_lpa);
+
+        uint64_t source_lba;
+        bool written = true;
+
+        if (entry != state->page_map.end()) {
+
+            // Latest version is in a log zone
+            source_lba = entry->second;
+
+        } else {
+
+            // Latest version is in the old data zone
+            source_lba = old_data_zone + offset;
+
+            if (offset >= state->data_wp[logical_zone])
+                written = false;
+        }
+
+        // Read the latest page
+        if (written) {
+            int ret = nvme_read(
+                state->fd,
+                state->nsid,
+                source_lba,
+                0, 0, 0, 0, 0, 0,
+                state->lba_size,
+                buffer.data(),
+                0,
+                nullptr
+            );
+
+            if (ret != 0)
+                return ret;
+
+        } else {
+            // Previously unwritten logical page
+            std::memset(buffer.data(), 0, state->lba_size);
+        }
+
+        // Write the page sequentially into the spare zone
+        int ret = nvme_write(
+            state->fd,
+            state->nsid,
+            new_data_zone + offset,
+            0, 0, 0, 0, 0, 0, 0,
+            state->lba_size,
+            buffer.data(),
+            0,
+            nullptr
+        );
+
+        if (ret != 0)
+            return ret;
+    }
+
+    // Update zone-level mapping
+    state->zone_map[logical_zone] = new_data_zone;
+
+    state->data_wp[logical_zone] =
+        state->zone_capacity_lbas;
+
+    // Remove obsolete page-level mappings
+    for (uint64_t offset = 0;
+         offset < state->zone_capacity_lbas;
+         offset++) {
+
+        state->page_map.erase(first_lpa + offset);
+    }
+
+    // The old data zone becomes the next spare
+    state->spare_zone = old_data_zone;
+
+    // Reset the old data zone
+    return nvme_zns_mgmt_send(
+        state->fd,
+        state->nsid,
+        old_data_zone,
+        false,
+        NVME_ZNS_ZSA_RESET,
+        0,
+        nullptr
+    );
+}
+
+int reclaim_log_zone(ftl_state *state,
+                     uint32_t victim)
+{
+    if (victim >= state->log_zones)
+        return -EINVAL;
+
+    if (state->log_wp[victim] != state->zone_capacity_lbas)
+        return -EINVAL;
+
+    // Identify logical data zones requiring a merge
+    auto data_zones = get_valid_data_zones(state, victim);
+
+    // Merge each logical data zone
+    for (uint64_t logical_zone : data_zones) {
+
+        int ret = merge_data_zone(state, logical_zone);
+
+        if (ret != 0)
+            return ret;
+    }
+
+    // Safety check before resetting
+    if (!get_valid_data_zones(state, victim).empty())
+        return -EBUSY;
+
+    // Reset the victim log zone
+    uint64_t victim_lba =
+        victim * state->zone_size_lbas;
+
+    int ret = nvme_zns_mgmt_send(
+        state->fd,
+        state->nsid,
+        victim_lba,
+        false,
+        NVME_ZNS_ZSA_RESET,
+        0,
+        nullptr
+    );
+
+    if (ret != 0)
+        return ret;
+
+    // Mark the log zone as free
+    state->log_wp[victim] = 0;
+
+    return 0;
+}
+
+void gc_worker(ftl_state *state)
+{
+    try {
+        std::unique_lock<std::mutex> lock(state->gc_mutex);
+
+        while (true) {
+
+            // Sleep until GC is required
+            state->gc_cv.wait(lock, [&]() {
+                return state->stop_gc ||
+                       should_start_gc(state);
+            });
+
+            if (state->stop_gc)
+                return;
+
+            // Select a victim
+            int victim = select_victim(state);
+
+            if (victim < 0)
+                continue;
+
+            // Reclaim the selected log zone
+            int ret = reclaim_log_zone(state, victim);
+
+            if (ret != 0) {
+                state->gc_error = ret;
+                state->gc_cv.notify_all();
+                return;
+            }
+
+            state->gc_events++;
+
+            // Notify waiting user threads
+            state->gc_cv.notify_all();
+
+            // Allow user I/O between victim reclamations
+            lock.unlock();
+            std::this_thread::yield();
+            lock.lock();
+        }
+
+    } catch (const std::exception &) {
+
+        std::lock_guard<std::mutex> lock(state->gc_mutex);
+
+        state->gc_error = -EIO;
+        state->gc_cv.notify_all();
+    }
+}
+
 
 } // namespace
 
@@ -202,8 +502,10 @@ int init_ss_zns_device(zdev_init_params *params, user_zns_device **my_dev) {
     state->zone_size_lbas = zone_size_lbas;
     state->zone_capacity_lbas = zone_capacity_lbas;
     state->num_zones = num_zones;
-    state->log_zones = params->log_zones;
-
+    state->log_zones = params->log_zones - 1;
+    state->spare_zone =
+        state->log_zones * zone_size_lbas;
+    state->gc_wmark = params->gc_wmark;
     // Initialize mapping tables and log management
     uint64_t num_data_zones =
         num_zones - params->log_zones;
@@ -218,6 +520,10 @@ int init_ss_zns_device(zdev_init_params *params, user_zns_device **my_dev) {
 
         state->log_wp.resize(params->log_zones, 0);
         state->data_wp.resize(num_data_zones, 0);
+        state->reverse_map.resize(
+            params->log_zones,
+            std::vector<uint64_t>(zone_capacity_lbas, 0)
+        );
     }
     catch (const std::bad_alloc &) {
         delete state;
@@ -236,6 +542,20 @@ int init_ss_zns_device(zdev_init_params *params, user_zns_device **my_dev) {
 
     state->active_log = 0;
 
+    // Start the garbage collection thread
+    try {
+        state->gc_thread = std::thread(gc_worker, state);
+
+    } catch (const std::system_error &) {
+
+        delete state;
+        delete *my_dev;
+        *my_dev = nullptr;
+        close(fd);
+
+        return -EAGAIN;
+    }
+
     // Connect the private structure
     (*my_dev)->_private = state;
 
@@ -243,20 +563,41 @@ int init_ss_zns_device(zdev_init_params *params, user_zns_device **my_dev) {
 }
 }
 
-int deinit_ss_zns_device(user_zns_device *my_dev) {
-
+int deinit_ss_zns_device(user_zns_device *my_dev)
+{
     if (my_dev == nullptr || my_dev->_private == nullptr)
         return -EINVAL;
 
     auto *state = static_cast<ftl_state *>(my_dev->_private);
 
+    // Signal the GC thread to terminate
+    {
+        std::lock_guard<std::mutex> lock(state->gc_mutex);
+
+        state->stop_gc = true;
+    }
+
+    // Wake the GC thread if it is sleeping
+    state->gc_cv.notify_all();
+
+    // Wait until the GC thread terminates
+    if (state->gc_thread.joinable())
+        state->gc_thread.join();
+
+    // Print garbage collection statistics
+    std::printf(
+        "[stosys-stats] GC reclaimed %llu log zones\n",
+        static_cast<unsigned long long>(state->gc_events)
+    );
+
+    int gc_error = state->gc_error;
+
     close(state->fd);
 
     delete state;
-
     delete my_dev;
 
-    return 0;
+    return gc_error;
 }
 
 int zns_udevice_write(struct user_zns_device *my_dev, uint64_t address, void *buffer, uint32_t size){
@@ -271,6 +612,8 @@ int zns_udevice_write(struct user_zns_device *my_dev, uint64_t address, void *bu
 
     // FTL state
     auto *state = static_cast<ftl_state *>(my_dev->_private);
+
+    std::unique_lock<std::mutex> lock(state->gc_mutex);
 
     uint64_t first_lpa = address / state->lba_size;
     uint64_t num_pages = size / state->lba_size;
@@ -308,16 +651,43 @@ int zns_udevice_write(struct user_zns_device *my_dev, uint64_t address, void *bu
 
         } else {
 
-            // Find an available log zone
-            while (state->active_log < state->log_zones &&
-                state->log_wp[state->active_log] >=
+            state->gc_cv.notify_all();
+
+            state->gc_cv.wait(lock, [&]() {
+
+                if (state->stop_gc || state->gc_error != 0)
+                    return true;
+
+                uint64_t used =
+                    state->log_wp[state->active_log];
+
+                // Continue writing to a partially filled log zone
+                if (used > 0 && used < state->zone_capacity_lbas)
+                    return true;
+
+                // Otherwise, wait until we can use a free log zone
+                return count_free_log_zones(state) > 0 &&
+                    !should_start_gc(state);
+            });
+
+            if (state->gc_error != 0)
+                return state->gc_error;
+
+            if (state->stop_gc)
+                return -ESHUTDOWN;
+
+            // Select a free zone if the current one is full
+            if (state->log_wp[state->active_log] >=
                 state->zone_capacity_lbas) {
 
-                state->active_log++;
-            }
+                for (uint32_t j = 0; j < state->log_zones; j++) {
 
-            if (state->active_log >= state->log_zones)
-                return -ENOSPC;
+                    if (state->log_wp[j] == 0) {
+                        state->active_log = j;
+                        break;
+                    }
+                }
+            }
 
             physical_lba =
                 state->active_log * state->zone_size_lbas +
@@ -350,8 +720,28 @@ int zns_udevice_write(struct user_zns_device *my_dev, uint64_t address, void *bu
         } else {
 
             state->page_map[logical_lpa] = physical_lba;
+
+            state->reverse_map[state->active_log]
+                            [state->log_wp[state->active_log]]
+                            = logical_lpa;
+
             state->log_wp[state->active_log]++;
+
+            state->gc_cv.notify_all();
         }
+        if (!use_data_zone ||
+            page_offset + 1 == state->zone_capacity_lbas) {
+
+            lock.unlock();
+            std::this_thread::yield();
+            lock.lock();
+        }
+
+        if (state->gc_error != 0)
+            return state->gc_error;
+
+        if (state->stop_gc)
+            return -ESHUTDOWN;
     }
 
     return 0;
@@ -373,6 +763,11 @@ int zns_udevice_read(struct user_zns_device *my_dev, uint64_t address, void *buf
         return -EINVAL;
 
     auto *state = static_cast<ftl_state *>(my_dev->_private);
+
+    std::lock_guard<std::mutex> lock(state->gc_mutex);
+
+    if (state->gc_error != 0)
+        return state->gc_error;
 
     uint64_t first_lpa = address / state->lba_size;
     uint64_t num_pages = size / state->lba_size;
