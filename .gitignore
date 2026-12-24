@@ -1,0 +1,20 @@
+# CMake generated files
+/CMakeFiles/
+/CMakeCache.txt
+/cmake_install.cmake
+/Makefile
+
+# Build directories
+/build/
+/bin/
+/lib/
+
+# Compiled files
+*.o
+*.a
+*.so
+
+# Temporary files
+*.tmp
+*.swp
+*~
